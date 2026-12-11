@@ -1,0 +1,208 @@
+
+git clone https://github.com/brendandburns/designing-distributed-systems.git
+
+curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-amd64
+chmod +x ./kind
+sudo mv ./kind /usr/local/bin/kind
+
+kind delete cluster --name sharded-memcache 2>/dev/null
+kind create cluster --name sharded-memcache
+
+
+docker pull memcached
+docker pull anchorfree/twemproxy
+docker pull busybox:1.36
+docker save memcached | docker exec -i sharded-memcache-control-plane ctr -n k8s.io images import -
+docker save anchorfree/twemproxy | docker exec -i sharded-memcache-control-plane ctr -n k8s.io images import -
+docker save busybox:1.36 | docker exec -i sharded-memcache-control-plane ctr -n k8s.io images import -
+docker exec sharded-memcache-control-plane crictl images | grep -E 'memcached|tw|busybox'
+
+
+cat > memcached-shards.yaml <<'EOF'
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: sharded-memcache
+spec:
+  serviceName: "memcache"
+  replicas: 3
+  selector:
+    matchLabels:
+      app: memcache
+  template:
+    metadata:
+      labels:
+        app: memcache
+    spec:
+      terminationGracePeriodSeconds: 10
+      containers:
+      - name: memcache
+        image: memcached
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 11211
+          name: memcache
+EOF
+kubectl create -f memcached-shards.yaml
+
+cat > memcached-service.yaml <<'EOF'
+apiVersion: v1
+kind: Service
+metadata:
+  name: memcache
+  labels:
+    app: memcache
+spec:
+  ports:
+  - port: 11211
+    name: memcache
+  clusterIP: None
+  selector:
+    app: memcache
+EOF
+kubectl create -f memcached-service.yaml
+kubectl rollout status statefulset/sharded-memcache --timeout=300s
+
+
+cat > nutcracker.yaml <<'EOF'
+memcache:
+  listen: 127.0.0.1:11211
+  hash: fnv1a_64
+  distribution: ketama
+  auto_eject_hosts: true
+  timeout: 400
+  server_retry_timeout: 2000
+  server_failure_limit: 1
+  servers:
+   - sharded-memcache-0.memcache.default.svc.cluster.local:11211:1
+   - sharded-memcache-1.memcache.default.svc.cluster.local:11211:1
+   - sharded-memcache-2.memcache.default.svc.cluster.local:11211:1
+EOF
+kubectl create configmap twem-config --from-file=nutcracker.yaml
+
+# Pod (файл memcached-ambassador-pod.yaml): контейнер приложения + контейнер-посол
+cat > memcached-ambassador-pod.yaml <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: sharded-memcache-ambassador
+spec:
+  containers:
+    - name: app
+      image: busybox:1.36
+      imagePullPolicy: IfNotPresent
+      command: ["sleep", "infinity"]
+    - name: twemproxy
+      image: anchorfree/twemproxy
+      imagePullPolicy: IfNotPresent
+      command:
+        - nutcracker
+        - -c
+        - /etc/config/nutcracker.yaml
+        - -v
+        - "7"
+        - -s
+        - "6222"
+      volumeMounts:
+        - name: config-volume
+          mountPath: /etc/config
+  volumes:
+    - name: config-volume
+      configMap:
+        name: twem-config
+EOF
+kubectl create -f memcached-ambassador-pod.yaml
+kubectl wait --for=condition=Ready pod/sharded-memcache-ambassador --timeout=180s
+
+kubectl get all
+kubectl logs sharded-memcache-ambassador -c twemproxy
+
+kubectl exec sharded-memcache-ambassador -c app -- sh -c 'printf "set key1 0 0 5\r\nvalue\r\n" | nc -w 1 127.0.0.1 11211'
+kubectl exec sharded-memcache-ambassador -c app -- sh -c 'printf "set key2 0 0 5\r\nvalue\r\n" | nc -w 1 127.0.0.1 11211'
+kubectl exec sharded-memcache-ambassador -c app -- sh -c 'printf "set key3 0 0 5\r\nvalue\r\n" | nc -w 1 127.0.0.1 11211'
+kubectl exec sharded-memcache-ambassador -c app -- sh -c 'printf "set key4 0 0 5\r\nvalue\r\n" | nc -w 1 127.0.0.1 11211'
+kubectl exec sharded-memcache-ambassador -c app -- sh -c 'printf "set key5 0 0 5\r\nvalue\r\n" | nc -w 1 127.0.0.1 11211'
+kubectl exec sharded-memcache-ambassador -c app -- sh -c 'printf "set key6 0 0 5\r\nvalue\r\n" | nc -w 1 127.0.0.1 11211'
+kubectl exec sharded-memcache-ambassador -c app -- sh -c 'printf "get key3\r\n" | nc -w 1 127.0.0.1 11211'
+
+kubectl exec sharded-memcache-ambassador -c app -- ping -c 1 sharded-memcache-0.memcache
+kubectl exec sharded-memcache-ambassador -c app -- sh -c 'printf "stats\r\n" | nc -w 1 sharded-memcache-0.memcache 11211' | grep curr_items
+kubectl exec sharded-memcache-ambassador -c app -- sh -c 'printf "stats\r\n" | nc -w 1 sharded-memcache-1.memcache 11211' | grep curr_items
+kubectl exec sharded-memcache-ambassador -c app -- sh -c 'printf "stats\r\n" | nc -w 1 sharded-memcache-2.memcache 11211' | grep curr_items
+
+cat > shared-nutcracker.yaml <<'EOF'
+memcache:
+  listen: 0.0.0.0:11211
+  hash: fnv1a_64
+  distribution: ketama
+  auto_eject_hosts: true
+  timeout: 400
+  server_retry_timeout: 2000
+  server_failure_limit: 1
+  servers:
+    - sharded-memcache-0.memcache:11211:1
+    - sharded-memcache-1.memcache:11211:1
+    - sharded-memcache-2.memcache:11211:1
+EOF
+kubectl create configmap --from-file=shared-nutcracker.yaml shared-twem-config
+
+cat > shared-twemproxy-deploy.yaml <<'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shared-twemproxy
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: shared-twemproxy
+  template:
+    metadata:
+      labels:
+        app: shared-twemproxy
+    spec:
+      containers:
+      - name: twemproxy
+        image: anchorfree/twemproxy
+        imagePullPolicy: IfNotPresent
+        command:
+        - nutcracker
+        - -c
+        - /etc/config/shared-nutcracker.yaml
+        - -v
+        - "7"
+        - -s
+        - "6222"
+        ports:
+        - containerPort: 11211
+        volumeMounts:
+        - name: config-volume
+          mountPath: /etc/config
+      volumes:
+      - name: config-volume
+        configMap:
+          name: shared-twem-config
+EOF
+kubectl create -f shared-twemproxy-deploy.yaml
+kubectl rollout status deployment/shared-twemproxy --timeout=300s
+
+cat > shard-router-service.yaml <<'EOF'
+kind: Service
+apiVersion: v1
+metadata:
+  name: shard-router-service
+spec:
+  selector:
+    app: shared-twemproxy
+  ports:
+    - protocol: TCP
+      port: 11211
+      targetPort: 11211
+EOF
+kubectl create -f shard-router-service.yaml
+
+kubectl get pods -l app=shared-twemproxy -o wide
+kubectl get svc shard-router-service
+
+kubectl exec sharded-memcache-ambassador -c app -- sh -c 'printf "set router1 0 0 5\r\nvalue\r\n" | nc -w 1 shard-router-service 11211'
+kubectl exec sharded-memcache-ambassador -c app -- sh -c 'printf "get router1\r\n" | nc -w 1 shard-router-service 11211'
