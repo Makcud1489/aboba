@@ -1,0 +1,130 @@
+
+git clone https://github.com/brendandburns/designing-distributed-systems.git
+curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-amd64
+chmod +x ./kind
+sudo mv ./kind /usr/local/bin/kind
+
+kind delete cluster --name adapter 2>/dev/null
+kind create cluster --name adapter
+
+docker pull prom/prometheus:v3.8.0
+docker save prom/prometheus:v3.8.0 | docker exec -i adapter-control-plane ctr -n k8s.io images import -
+docker exec adapter-control-plane crictl images | grep -i prometheus
+
+cat > prometheus-config.yaml <<'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: default
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+    scrape_configs:
+      - job_name: prometheus
+        static_configs:
+          - targets:
+              - localhost:9090
+      - job_name: redis
+        static_configs:
+          - targets:
+              - adapter-example:9121
+EOF
+kubectl apply -f prometheus-config.yaml
+kubectl get configmap
+
+cat > prometheus.yaml <<'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v3.8.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--config.file=/etc/prometheus/prometheus.yml"
+            - "--storage.tsdb.path=/prometheus"
+          ports:
+            - containerPort: 9090
+          volumeMounts:
+            - name: prometheus-config
+              mountPath: /etc/prometheus
+      volumes:
+        - name: prometheus-config
+          configMap:
+            name: prometheus-config
+EOF
+kubectl apply -f prometheus.yaml
+kubectl rollout status deployment/prometheus --timeout=300s
+kubectl get pods
+
+docker pull redis:7.4-alpine
+docker pull oliver006/redis_exporter:v1.76.0
+docker save redis:7.4-alpine | docker exec -i adapter-control-plane ctr -n k8s.io images import -
+docker save oliver006/redis_exporter:v1.76.0 | docker exec -i adapter-control-plane ctr -n k8s.io images import -
+docker exec adapter-control-plane crictl images | grep -E 'redis|redis_exporter'
+
+cat > pod-redis.yaml <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: adapter-example
+  namespace: default
+  labels:
+    app: adapter-example
+spec:
+  containers:
+    - image: redis:7.4-alpine
+      name: redis
+      imagePullPolicy: IfNotPresent
+    # Адаптер, реализующий интерфейс Prometheus
+    - image: oliver006/redis_exporter:v1.76.0
+      name: adapter
+      imagePullPolicy: IfNotPresent
+EOF
+kubectl apply -f pod-redis.yaml
+
+cat > service-redis.yaml <<'EOF'
+apiVersion: v1
+kind: Service
+metadata:
+  name: adapter-example
+  namespace: default
+  labels:
+    app: adapter-example
+spec:
+  selector:
+    app: adapter-example
+  ports:
+    - name: metrics
+      port: 9121
+      targetPort: 9121
+EOF
+kubectl apply -f service-redis.yaml
+kubectl get svc
+kubectl wait --for=condition=Ready pod/adapter-example --timeout=300s
+
+
+kubectl port-forward svc/adapter-example 9121:9121 &
+sleep 5
+curl -s http://localhost:9121/metrics | grep redis_up
+
+
+kubectl port-forward deployment/prometheus 9090:9090 &
+sleep 30
+curl -s "http://localhost:9090/api/v1/query?query=redis_up"
+echo
+echo "В Codespaces откройте вкладку PORTS -> порт 9090 -> 'Открыть в браузере'"
+echo "В Prometheus: Status -> Targets, запрос redis_up"
