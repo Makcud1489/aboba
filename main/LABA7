@@ -1,0 +1,149 @@
+mkdir -p media
+cd media
+VIDEO_URL="https://www.openbeelden.nl/files/01/15/115594.115580.Boxing_Cats.mp4"
+curl -L --fail -o ./video.mp4 "$VIDEO_URL"
+
+
+if [ ! -s video.mp4 ]; then
+  docker run --rm -v "$PWD:/work" -w /work jrottenberg/ffmpeg:latest -f lavfi -i testsrc=duration=10:size=640x360:rate=25 video.mp4
+fi
+
+
+docker run --rm -v "$PWD:/work" -w /work jrottenberg/ffmpeg:latest -i video.mp4 -vf "select=not(mod(n\,100))" -fps_mode vfr thumb%03d.png
+ls
+cd ..
+
+
+git clone https://github.com/Egorich1991/work-queue.git
+cd work-queue
+
+
+curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-amd64
+chmod +x ./kind
+sudo mv ./kind /usr/local/bin/kind
+kind delete cluster --name work-queue 2>/dev/null
+kind create cluster --name work-queue
+
+
+docker pull itsthenetwork/nfs-server-alpine:latest
+docker pull jrottenberg/ffmpeg:latest
+kind load docker-image itsthenetwork/nfs-server-alpine:latest --name work-queue
+kind load docker-image jrottenberg/ffmpeg:latest --name work-queue
+
+
+kubectl create -f nfs-server.yaml
+
+
+docker build -f Dockerfile.producer -t producer .
+docker build -f Dockerfile.worker -t worker .
+kind load docker-image producer --name work-queue
+kind load docker-image worker --name work-queue
+
+
+cat > workqueue.py <<'EOF'
+import json
+import time
+
+import requests
+from kubernetes import client, config
+
+namespace = "default"
+
+
+def make_container(item):
+    container = client.V1Container()
+    container.name = "job"
+    container.image = "jrottenberg/ffmpeg:latest"
+    container.image_pull_policy = "IfNotPresent"
+    container.args = ["-y", "-i", "/data/videos/" + item, "-frames:v", "1",
+                      "/output/" + item + ".png"]
+    container.volume_mounts = [
+        client.V1VolumeMount(name="videos", mount_path="/data/videos"),
+        client.V1VolumeMount(name="thumbnails", mount_path="/output"),
+    ]
+    return container
+
+
+def make_job(item):
+    # Имя Job должно быть из строчных букв, цифр и "-"
+    name = "thumb-" + item.replace(".mp4", "").replace("_", "-").replace(".", "-").lower()
+    volumes = [
+        client.V1Volume(name="videos",
+                        host_path=client.V1HostPathVolumeSource(path="/tmp/videos")),
+        client.V1Volume(name="thumbnails",
+                        host_path=client.V1HostPathVolumeSource(path="/tmp/thumbnails",
+                                                                type="DirectoryOrCreate")),
+    ]
+    return client.V1Job(
+        metadata=client.V1ObjectMeta(name=name),
+        spec=client.V1JobSpec(
+            template=client.V1PodTemplateSpec(
+                metadata=client.V1ObjectMeta(labels={"job": name}),
+                spec=client.V1PodSpec(restart_policy="Never",
+                                      containers=[make_container(item)],
+                                      volumes=volumes))))
+
+
+def update_queue(batch):
+    response = requests.get("http://video-producer-service:8080/items")
+    items = json.loads(response.text)["items"]
+    jobs = batch.list_namespaced_job(namespace, watch=False)
+    for item in items:
+        job = make_job(item)
+        found = False
+        for j in jobs.items:
+            if j.metadata.name == job.metadata.name:
+                found = True
+        if not found:
+            print("Создаём задачу для", item, flush=True)
+            batch.create_namespaced_job(namespace, job)
+
+
+config.load_incluster_config()
+batch = client.BatchV1Api()
+
+while True:
+    try:
+        update_queue(batch)
+    except Exception as e:
+        print("Ошибка:", e, flush=True)
+    time.sleep(10)
+EOF
+
+
+cat > role.yaml <<'EOF'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: default
+  name: job-reader
+rules:
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["list", "get", "create"]
+EOF
+
+
+docker build -f Dockerfile.worker -t worker .
+kind load docker-image worker --name work-queue
+
+
+docker exec work-queue-control-plane mkdir -p /tmp/videos /tmp/thumbnails
+docker cp ../media/video.mp4 work-queue-control-plane:/tmp/videos/video.mp4
+
+
+kubectl apply -f role.yaml
+kubectl apply -f rolebinding.yaml
+kubectl apply -f producer-service.yaml
+kubectl apply -f producer-deployment.yaml
+kubectl apply -f worker-deployment.yaml
+
+kubectl rollout status deployment/video-producer --timeout=300s
+kubectl rollout status deployment/video-worker --timeout=300s
+
+
+sleep 40
+kubectl get all --context=kind-work-queue
+kubectl logs deployment/video-worker
+echo "Миниатюры на узле:"
+docker exec work-queue-control-plane ls /tmp/thumbnails
