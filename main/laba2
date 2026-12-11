@@ -1,0 +1,276 @@
+
+curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-amd64
+chmod +x ./kind
+sudo mv ./kind /usr/local/bin/kind
+kind version
+
+# --- 3. Создаём кластер
+kind delete cluster --name redis 2>/dev/null
+kind create cluster --name redis
+kind get clusters
+kubectl cluster-info
+
+# --- Загружаем образы в кластер
+docker pull redis:7
+docker pull anchorfree/twemproxy
+docker pull nginx
+docker pull busybox:1.36
+docker save redis:7 | docker exec -i redis-control-plane ctr -n k8s.io images import -
+docker save anchorfree/twemproxy | docker exec -i redis-control-plane ctr -n k8s.io images import -
+docker save nginx | docker exec -i redis-control-plane ctr -n k8s.io images import -
+docker save busybox:1.36 | docker exec -i redis-control-plane ctr -n k8s.io images import -
+docker exec redis-control-plane crictl images | grep -E 'redis|twemproxy|nginx|busybox'
+
+# =====================================================================
+# I. Шардируем Redis-хранилище
+# =====================================================================
+
+# --- 4. StatefulSet для Redis (файл redis-shards.yaml)
+cat > redis-shards.yaml <<'EOF'
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: sharded-redis
+spec:
+  serviceName: "redis"
+  replicas: 3
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      terminationGracePeriodSeconds: 10
+      containers:
+      - name: redis
+        image: redis:7
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 6379
+          name: redis
+EOF
+kubectl create -f redis-shards.yaml
+
+# --- 5. Service с DNS-именами (файл redis-service.yaml)
+cat > redis-service.yaml <<'EOF'
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  labels:
+    app: redis
+spec:
+  ports:
+  - port: 6379
+    name: redis
+  clusterIP: None
+  selector:
+    app: redis
+EOF
+kubectl create -f redis-service.yaml
+
+kubectl rollout status statefulset/sharded-redis --timeout=300s
+kubectl get pods
+
+# --- 6. Конфигурация twemproxy (файл nutcracker.yaml)
+cat > nutcracker.yaml <<'EOF'
+redis:
+  listen: 127.0.0.1:6379
+  hash: fnv1a_64
+  distribution: ketama
+  auto_eject_hosts: true
+  redis: true
+  timeout: 400
+  server_retry_timeout: 2000
+  server_failure_limit: 1
+  servers:
+    - sharded-redis-0.redis:6379:1
+    - sharded-redis-1.redis:6379:1
+    - sharded-redis-2.redis:6379:1
+EOF
+kubectl create configmap twem-config --from-file=./nutcracker.yaml
+
+# --- 7. Pod: контейнер приложения (redis-cli) + контейнер-посол (twemproxy)
+cat > twemproxy-ambassador-pod.yaml <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ambassador-example
+spec:
+  containers:
+    - name: app
+      image: redis:7
+      imagePullPolicy: IfNotPresent
+      command: ["sleep", "infinity"]
+    - name: twemproxy
+      image: anchorfree/twemproxy
+      imagePullPolicy: IfNotPresent
+      command:
+        - nutcracker
+        - -c
+        - /etc/config/nutcracker.yaml
+        - -v
+        - "7"
+        - -s
+        - "6222"
+      volumeMounts:
+        - name: config-volume
+          mountPath: /etc/config
+  volumes:
+    - name: config-volume
+      configMap:
+        name: twem-config
+EOF
+kubectl create -f twemproxy-ambassador-pod.yaml
+kubectl wait --for=condition=Ready pod/ambassador-example --timeout=180s
+
+# --- Проверка: пишем ключи через посла (127.0.0.1:6379)
+kubectl exec ambassador-example -c app -- redis-cli -h 127.0.0.1 set key1 value1
+kubectl exec ambassador-example -c app -- redis-cli -h 127.0.0.1 set key2 value2
+kubectl exec ambassador-example -c app -- redis-cli -h 127.0.0.1 set key3 value3
+kubectl exec ambassador-example -c app -- redis-cli -h 127.0.0.1 set key4 value4
+kubectl exec ambassador-example -c app -- redis-cli -h 127.0.0.1 set key5 value5
+kubectl exec ambassador-example -c app -- redis-cli -h 127.0.0.1 set key6 value6
+kubectl exec ambassador-example -c app -- redis-cli -h 127.0.0.1 get key3
+# Сколько ключей лежит на каждом шарде:
+kubectl exec sharded-redis-0 -- redis-cli dbsize
+kubectl exec sharded-redis-1 -- redis-cli dbsize
+kubectl exec sharded-redis-2 -- redis-cli dbsize
+
+# =====================================================================
+# II. Реализация 10%-ных экспериментов
+# =====================================================================
+
+# --- Конфигурация nginx (файл nginx.conf)
+# Исправлено: error_log и pid — в доступные для записи места
+cat > nginx.conf <<'EOF'
+worker_processes  5;
+error_log  /dev/stderr;
+pid        /tmp/nginx.pid;
+worker_rlimit_nofile 8192;
+
+events {
+  worker_connections  1024;
+}
+
+http {
+    upstream backend {
+        ip_hash;
+        server web weight=9;
+        server experiment;
+    }
+    server {
+        listen 127.0.0.1:80;
+        location / {
+            proxy_pass http://backend;
+        }
+    }
+}
+EOF
+kubectl create configmap experiment-config --from-file=nginx.conf
+
+# --- Сервисы 'web' (рабочая версия) и 'experiment' (эксперимент) и их pod-ы
+cat > web-experiment.yaml <<'EOF'
+apiVersion: v1
+kind: Service
+metadata:
+  name: experiment
+  labels:
+    app: experiment
+spec:
+  ports:
+  - port: 80
+    name: web
+  selector:
+    app: experiment
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  labels:
+    app: web
+spec:
+  ports:
+  - port: 80
+    name: web
+  selector:
+    app: web
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+      - name: nginx
+        image: nginx
+        imagePullPolicy: IfNotPresent
+        command: ["/bin/sh", "-c"]
+        args: ["echo 'PROD version (web)' > /usr/share/nginx/html/index.html; exec nginx -g 'daemon off;'"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: experiment
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: experiment
+  template:
+    metadata:
+      labels:
+        app: experiment
+    spec:
+      containers:
+      - name: nginx
+        image: nginx
+        imagePullPolicy: IfNotPresent
+        command: ["/bin/sh", "-c"]
+        args: ["echo 'EXPERIMENT version' > /usr/share/nginx/html/index.html; exec nginx -g 'daemon off;'"]
+EOF
+kubectl create -f web-experiment.yaml
+kubectl rollout status deployment/web --timeout=180s
+kubectl rollout status deployment/experiment --timeout=180s
+
+# --- Pod: контейнер приложения (busybox) + контейнер-посол (nginx)
+cat > nginx-ambassador-pod.yaml <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: experiment-example
+spec:
+  containers:
+    - name: app
+      image: busybox:1.36
+      imagePullPolicy: IfNotPresent
+      command: ["sleep", "infinity"]
+    - name: nginx
+      image: nginx
+      imagePullPolicy: IfNotPresent
+      volumeMounts:
+        - name: config-volume
+          mountPath: /etc/nginx
+  volumes:
+    - name: config-volume
+      configMap:
+        name: experiment-config
+EOF
+kubectl create -f nginx-ambassador-pod.yaml
+kubectl wait --for=condition=Ready pod/experiment-example --timeout=180s
+
+# --- Проверка: приложение обращается к localhost, посол проксирует на web/experiment
+kubectl exec experiment-example -c app -- wget -qO- http://127.0.0.1/
+kubectl get pods
