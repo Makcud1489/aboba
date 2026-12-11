@@ -1,0 +1,42 @@
+git clone https://github.com/brendandburns/topz.git
+cd topz
+
+cat > cmd/server/main.go <<'EOF'
+package main
+
+import (
+	"flag"
+	"log"
+	"net/http"
+
+	"github.com/brendandburns/topz/pkg/topz"
+)
+
+func main() {
+	addr := flag.String("addr", "localhost:8080", "адрес сервера")
+	flag.Parse()
+	http.HandleFunc("/topz", topz.HandleTopz)
+	log.Fatal(http.ListenAndServe(*addr, nil))
+}
+EOF
+
+docker run --rm -u $(id -u):$(id -g) -e CGO_ENABLED=0 -e GOCACHE=/tmp/gocache -e GOPATH=/tmp/gopath -e GOFLAGS="-mod=mod -buildvcs=false" -v $PWD:/src -w /src golang:1.23 go build -o main ./cmd/server
+
+docker build -t topz .
+
+cat > Dockerfile.app <<'EOF'
+FROM debian:12-slim
+CMD ["tail", "-f", "/dev/null"]
+EOF
+docker build -f Dockerfile.app -t app .
+
+docker rm -f topz-sidecar app-container 2>/dev/null
+docker run -d --name app-container app
+docker ps
+APP_ID=$(docker ps -q --filter name=app-container)
+echo "APP_ID = $APP_ID"
+
+docker run -d --name topz-sidecar --pid=container:${APP_ID} -p 8080:8080 topz /server -addr 0.0.0.0:8080
+
+sleep 3
+curl http://localhost:8080/topz
