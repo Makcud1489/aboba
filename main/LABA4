@@ -1,0 +1,257 @@
+
+git clone https://github.com/brendandburns/designing-distributed-systems.git
+
+# --- I. Проверка nginx в Docker (nginx слушает порт 80, поэтому -p 8080:80)
+docker rm -f test-nginx 2>/dev/null
+docker run -d --name test-nginx -p 8080:80 nginx
+sleep 3
+curl http://localhost:8080/
+docker ps
+docker stop test-nginx
+docker rm test-nginx
+
+# --- Устанавливаем KIND и создаём кластер
+curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-amd64
+chmod +x ./kind
+sudo mv ./kind /usr/local/bin/kind
+kind delete cluster --name replica 2>/dev/null
+kind create cluster --name replica
+
+# --- Образы
+docker pull varnish
+docker pull nginx
+docker save varnish | docker exec -i replica-control-plane ctr -n k8s.io images import -
+docker save nginx | docker exec -i replica-control-plane ctr -n k8s.io images import -
+docker exec replica-control-plane crictl images | grep -E 'nginx|varnish'
+
+# --- Deployment (файл dictionary-deploy.yaml)
+cat > dictionary-deploy.yaml <<'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dictionary-server
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: dictionary-server
+  template:
+    metadata:
+      labels:
+        app: dictionary-server
+    spec:
+      containers:
+      - name: server
+        image: nginx
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 80
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 80
+          initialDelaySeconds: 5
+          periodSeconds: 5
+EOF
+kubectl create -f dictionary-deploy.yaml
+kubectl rollout status deployment/dictionary-server --timeout=300s
+kubectl get pods
+
+# --- Балансировщик нагрузки (файл dictionary-service.yaml)
+cat > dictionary-service.yaml <<'EOF'
+kind: Service
+apiVersion: v1
+metadata:
+  name: dictionary-server-service
+spec:
+  type: NodePort
+  selector:
+    app: dictionary-server
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 80
+      nodePort: 30080
+EOF
+kubectl create -f dictionary-service.yaml
+kubectl get services
+
+# --- Проверка по IP узла и NodePort
+kubectl get nodes -o wide
+NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+curl http://$NODE_IP:30080
+
+# =====================================================================
+# II. Кэширующая прослойка Varnish
+# =====================================================================
+cat > default.vcl <<'EOF'
+vcl 4.0;
+
+backend default {
+  .host = "dictionary-server-service";
+  .port = "80";
+}
+EOF
+kubectl create configmap varnish-config --from-file=default.vcl
+kubectl get configmap
+
+# Память уменьшена с 2Gi до 256Mi, чтобы поды поместились в Codespaces
+cat > varnish-deploy.yaml <<'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: varnish-cache
+spec:
+  selector:
+    matchLabels:
+      app: varnish-cache
+  replicas: 2
+  template:
+    metadata:
+      labels:
+        app: varnish-cache
+    spec:
+      containers:
+      - name: cache
+        resources:
+          requests:
+            memory: 256Mi
+        image: varnish
+        imagePullPolicy: IfNotPresent
+        command:
+        - varnishd
+        - -F
+        - -f
+        - /etc/varnish-config/default.vcl
+        - -a
+        - 0.0.0.0:8080
+        - -s
+        - malloc,256m
+        ports:
+        - containerPort: 8080
+        volumeMounts:
+        - name: varnish
+          mountPath: /etc/varnish-config
+      volumes:
+      - name: varnish
+        configMap:
+          name: varnish-config
+EOF
+kubectl create -f varnish-deploy.yaml
+kubectl rollout status deployment/varnish-cache --timeout=300s
+kubectl get pods
+
+cat > varnish-service.yaml <<'EOF'
+kind: Service
+apiVersion: v1
+metadata:
+  name: varnish-service
+spec:
+  selector:
+    app: varnish-cache
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 8080
+EOF
+kubectl create -f varnish-service.yaml
+
+kubectl port-forward svc/varnish-service 8081:80 &
+sleep 5
+curl -I http://localhost:8081/
+curl -I http://localhost:8081/
+
+# =====================================================================
+# III. nginx и SSL-мост
+# =====================================================================
+openssl version
+openssl genrsa -out server.key 2048
+openssl req -x509 -new -key server.key -days 365 -out server.crt -subj "/CN=my-domain.com"
+
+kubectl create secret tls ssl --cert=server.crt --key=server.key
+kubectl get secret
+
+cat > nginx.conf <<'EOF'
+events {
+  worker_connections  1024;
+}
+
+http {
+  server {
+    listen 443 ssl;
+    server_name my-domain.com www.my-domain.com;
+    ssl_certificate         /etc/certs/tls.crt;
+    ssl_certificate_key     /etc/certs/tls.key;
+
+    location / {
+        proxy_pass http://varnish-service:80;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+  }
+}
+EOF
+kubectl create configmap nginx-conf --from-file=nginx.conf
+
+cat > nginx-deploy.yaml <<'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx-ssl
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: nginx-ssl
+  template:
+    metadata:
+      labels:
+        app: nginx-ssl
+    spec:
+      containers:
+      - name: nginx
+        image: nginx
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 443
+        volumeMounts:
+        - name: conf
+          mountPath: /etc/nginx/nginx.conf
+          subPath: nginx.conf
+        - name: certs
+          mountPath: /etc/certs
+          readOnly: true
+      volumes:
+      - name: conf
+        configMap:
+          name: nginx-conf
+      - name: certs
+        secret:
+          secretName: ssl
+EOF
+kubectl create -f nginx-deploy.yaml
+kubectl rollout status deployment/nginx-ssl --timeout=300s
+
+cat > nginx-service.yaml <<'EOF'
+kind: Service
+apiVersion: v1
+metadata:
+  name: nginx-service
+spec:
+  selector:
+    app: nginx-ssl
+  type: LoadBalancer
+  ports:
+    - protocol: TCP
+      port: 443
+      targetPort: 443
+EOF
+kubectl create -f nginx-service.yaml
+
+kubectl port-forward svc/nginx-service 8443:443 &
+sleep 5
+curl -k https://localhost:8443/
+echo "В Codespaces: вкладка PORTS -> порт 8443 -> 'Открыть в браузере' (сертификат самоподписанный)"
+
